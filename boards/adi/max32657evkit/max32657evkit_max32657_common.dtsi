@@ -92,7 +92,6 @@
 	pinctrl-names = "default";
 	i2c-scl-hz = <DT_FREQ_K(200)>;
 	i3c-scl-hz = <DT_FREQ_K(800)>;
-	i3c-od-scl-hz = <DT_FREQ_K(400)>;
 	status = "okay";
 
 	adxl367: adxl367@530000000000000000 {

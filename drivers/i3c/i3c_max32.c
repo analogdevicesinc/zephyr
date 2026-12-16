@@ -2,7 +2,7 @@
  * Copyright (c) 2016 Freescale Semiconductor, Inc.
  * Copyright (c) 2019 NXP
  * Copyright (c) 2022 Intel Corporation
- * Copyright (c) 2024-2025 Analog Devices, Inc.
+ * Copyright (c) 2024-2026 Analog Devices, Inc.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -40,19 +40,19 @@ struct max32_i3c_config {
 	const struct device *clock;
 	struct max32_perclk perclk;
 	void (*irq_config_func)(const struct device *dev);
-	bool disable_open_drain_high_pp;
 };
 
 struct max32_i3c_data {
 	/** Common I3C Driver Data */
 	struct i3c_driver_data common;
-	uint32_t od_clock;
 
 	/** Mutex to serialize access */
 	struct k_mutex lock;
 
 	/** Condvar for waiting for bus to be in IDLE state */
 	struct k_condvar condvar;
+
+	enum i3c_bus_mode mode;
 
 #ifdef CONFIG_I3C_USE_IBI
 	struct {
@@ -1644,7 +1644,7 @@ static int max32_i3c_configure(const struct device *dev, enum i3c_config_type ty
 	mxc_i3c_regs_t *regs = cfg->regs;
 	mxc_i3c_config_t hal_cfg;
 	struct i3c_config_controller *ctrl_cfg = config;
-	uint32_t clock_freq;
+	uint32_t clock_freq, scl_ns, i2c_scl_ns, clock_ns, high_ns, low_ns;
 	int ret = 0;
 
 	if (type != I3C_CONFIG_CONTROLLER) {
@@ -1659,20 +1659,68 @@ static int max32_i3c_configure(const struct device *dev, enum i3c_config_type ty
 		return -EINVAL;
 	}
 
+	if (ctrl_cfg->scl.i3c > (clock_freq / 2U)) {
+		LOG_ERR("I3C SCL frequency too high");
+		return -EINVAL;
+	}
+
 	memcpy(&data->common.ctrl_config, ctrl_cfg, sizeof(*ctrl_cfg));
 
 	hal_cfg.target_mode = false;
-	hal_cfg.pp_hz = ctrl_cfg->scl.i3c;
-	hal_cfg.od_hz = data->od_clock;
-	hal_cfg.i2c_hz = ctrl_cfg->scl.i2c;
 
 	ret = MXC_I3C_Init(regs, &hal_cfg);
 	if (ret < 0) {
 		return -EIO;
 	}
 
-	MXC_I3C_SetODFrequency(regs, hal_cfg.od_hz, !cfg->disable_open_drain_high_pp);
-	MXC_I3C_SetI2CFrequency(regs, hal_cfg.i2c_hz);
+	scl_ns = NSEC_PER_SEC / ctrl_cfg->scl.i3c;
+	i2c_scl_ns = NSEC_PER_SEC / ctrl_cfg->scl.i2c;
+	clock_ns = NSEC_PER_SEC / clock_freq;
+	if (data->mode == I3C_BUS_MODE_MIXED_FAST || data->mode == I3C_BUS_MODE_MIXED_LIMITED) {
+		/* Fast I2C devices on bus, limit high time to 41ns max */
+		high_ns = MIN(scl_ns / 2, 41U);
+	} else if (data->mode == I3C_BUS_MODE_MIXED_SLOW) {
+		/* Slow I2C devices on bus, not supported */
+		LOG_ERR("Slow I2C devices on bus not supported");
+		return -ENOTSUP;
+	} else {
+		/* Pure I3C bus, relax timing constraints */
+		high_ns = scl_ns / 2;
+	}
+
+	if (high_ns < clock_ns) {
+		LOG_WRN("I3C SCL high time %u ns too short for clock %u Hz", high_ns,
+			clock_freq);
+		high_ns = clock_ns;
+	}
+
+	low_ns = (scl_ns > high_ns) ? (scl_ns - high_ns) : high_ns;
+	if (low_ns < high_ns) {
+		low_ns = high_ns;
+	}
+
+	if (MXC_I3C_SetPPPeriod(regs, high_ns, low_ns) < 0) {
+		LOG_ERR("Push-Pull period setting failed");
+		return -EINVAL;
+	}
+
+	if (MXC_I3C_SetODPeriod(regs, ctrl_cfg->scl_od_min.high_ns, ctrl_cfg->scl_od_min.low_ns) <
+	    0) {
+		LOG_ERR("Open-drain period setting failed");
+		return -EINVAL;
+	}
+
+	high_ns = ((i2c_scl_ns / 2) / ctrl_cfg->scl_od_min.low_ns) * ctrl_cfg->scl_od_min.low_ns;
+	low_ns = i2c_scl_ns - high_ns;
+	if (MXC_I3C_SetI2CPeriod(regs, high_ns, low_ns) < 0) {
+		LOG_ERR("I2C period setting failed");
+		return -EINVAL;
+	}
+
+	LOG_DBG("I3C configured: PP %u Hz, OD %u Hz, I2C %u Hz", MXC_I3C_GetPPFrequency(regs),
+		MXC_I3C_GetODFrequency(regs), MXC_I3C_GetI2CFrequency(regs));
+
+	MXC_I3C_Controller_Enable(regs);
 
 	return 0;
 }
@@ -1803,6 +1851,8 @@ static int max32_i3c_init(const struct device *dev)
 		return ret;
 	}
 
+	MXC_SYS_Reset_Periph(MXC_SYS_RESET0_I3C);
+
 	ret = clock_control_on(cfg->clock, (clock_control_subsys_t)&cfg->perclk);
 	if (ret) {
 		return ret;
@@ -1821,6 +1871,8 @@ static int max32_i3c_init(const struct device *dev)
 
 	/* HDR mode is not supported. */
 	ctrl_config->supported_hdr = 0U;
+
+	data->mode = i3c_bus_mode(&cfg->common.dev_list);
 
 	ret = max32_i3c_configure(dev, I3C_CONFIG_CONTROLLER, ctrl_config);
 	if (ret) {
@@ -1998,13 +2050,16 @@ static DEVICE_API(i3c, max32_i3c_driver_api) = {
 		.common.dev_list.num_i2c = ARRAY_SIZE(max32_i3c_i2c_device_array_##id),            \
 		.common.flags = I3C_CONTROLLER_CONFIG_FLAGS_DT_INST(id),                           \
 		.pctrl = PINCTRL_DT_INST_DEV_CONFIG_GET(id),                                       \
-		.disable_open_drain_high_pp = DT_INST_PROP(id, disable_open_drain_high_pp),        \
 	};                                                                                         \
 	static struct max32_i3c_data max32_i3c_data_##id = {                                       \
-		.od_clock = DT_INST_PROP_OR(id, i3c_od_scl_hz, 0),                                 \
 		.common.ctrl_config.scl.i3c = DT_INST_PROP_OR(id, i3c_scl_hz, 0),                  \
 		.common.ctrl_config.scl.i2c = DT_INST_PROP_OR(id, i2c_scl_hz, 0),                  \
+		.common.ctrl_config.scl_od_min.high_ns = DT_INST_PROP(id, od_thigh_min_ns),        \
+		.common.ctrl_config.scl_od_min.low_ns = DT_INST_PROP(id, od_tlow_min_ns),          \
 	};                                                                                         \
+	BUILD_ASSERT(DT_INST_PROP(id, od_tlow_min_ns) >= I3C_OD_TLOW_MIN_NS,                       \
+		     "Open-drain low "                                                             \
+		     "clock pulse length too short");                                              \
 	PM_DEVICE_DT_INST_DEFINE(id, max32_i3c_pm_action);                                         \
 	I3C_CONTROLLER_DT_INST_DEFINE(id, max32_i3c_init, PM_DEVICE_DT_INST_GET(id),               \
 				      &max32_i3c_data_##id, &max32_i3c_config_##id, POST_KERNEL,   \
