@@ -1915,7 +1915,6 @@ static int max32_i3c_i2c_api_transfer(const struct device *dev, struct i2c_msg *
 	struct max32_i3c_data *data = dev->data;
 	mxc_i3c_regs_t *regs = config->regs;
 	int ret = 0;
-	int readb = 0;
 	uint32_t max_rd = MXC_F_I3C_CONT_CTRL1_TERM_RD >> MXC_F_I3C_CONT_CTRL1_TERM_RD_POS;
 	size_t chunk_size;
 
@@ -1961,6 +1960,7 @@ static int max32_i3c_i2c_api_transfer(const struct device *dev, struct i2c_msg *
 
 		if (is_read) {
 			bool emit_stop_between = false;
+			int readb = 0;
 
 			while (readb < msgs[i].len) {
 				if (msgs[i].len - readb > max_rd) {
