@@ -52,6 +52,10 @@ struct max32_i3c_data {
 	/** Condvar for waiting for bus to be in IDLE state */
 	struct k_condvar condvar;
 
+	/** Signaled by the ISR when a requested transfer event occurred */
+	struct k_sem xfer;
+
+
 	enum i3c_bus_mode mode;
 
 #ifdef CONFIG_I3C_USE_IBI
@@ -432,9 +436,42 @@ static inline void max32_i3c_wait_idle(struct max32_i3c_data *data, mxc_i3c_regs
 	}
 }
 
+/** Interrupt sources used to wait for controller transfer progress. */
+#define MAX32_I3C_XFER_INTEN                                                                       \
+	(MXC_F_I3C_CONT_INTEN_REQ_DONE | MXC_F_I3C_CONT_INTEN_DONE | MXC_F_I3C_CONT_INTEN_RX_RDY | \
+	 MXC_F_I3C_CONT_INTEN_TX_NFULL | MXC_F_I3C_CONT_INTEN_ERRWARN)
+
+/** Maximum time to wait for a single transfer event. */
+#define MAX32_I3C_XFER_TIMEOUT K_MSEC(10)
+
+/**
+ * @brief Sleep until one of the requested controller interrupts fires.
+ *
+ * @param data Pointer to controller device instance data.
+ * @param regs Pointer to controller registers.
+ * @param mask MXC_F_I3C_CONT_INTEN_* sources to wait for.
+ *
+ * @retval 0 If an event occurred.
+ * @retval -ETIMEDOUT If no event occurred in time.
+ */
+static int max32_i3c_wait_event(struct max32_i3c_data *data, mxc_i3c_regs_t *regs, uint32_t mask)
+{
+	k_sem_reset(&data->xfer);
+	regs->cont_inten = mask;
+
+	if (k_sem_take(&data->xfer, MAX32_I3C_XFER_TIMEOUT) != 0) {
+		regs->cont_intclr = mask;
+
+		return -ETIMEDOUT;
+	}
+
+	return 0;
+}
+
 /**
  * @brief Tell controller to emit START.
  *
+ * @param data Pointer to controller device instance data.
  * @param regs Pointer to controller registers.
  * @param addr Target address.
  * @param is_i2c True if this is I2C transactions, false if I3C.
@@ -443,11 +480,11 @@ static inline void max32_i3c_wait_idle(struct max32_i3c_data *data, mxc_i3c_regs
  *
  * @return 0 if successful, or negative if error.
  */
-static int max32_i3c_request_emit_start(mxc_i3c_regs_t *regs, uint8_t addr, bool is_i2c,
-					bool is_read, size_t read_sz)
+static int max32_i3c_request_emit_start(struct max32_i3c_data *data, mxc_i3c_regs_t *regs,
+					uint8_t addr, bool is_i2c, bool is_read, size_t read_sz)
 {
 	uint32_t cont_ctrl1;
-	int ret = 0;
+	int ret;
 
 	cont_ctrl1 = (is_i2c ? 1 : 0) << MXC_F_I3C_CONT_CTRL1_TYPE_POS;
 	cont_ctrl1 |= CONT_CTRL1_IBIRESP_NACK << MXC_F_I3C_CONT_CTRL1_IBIRESP_POS;
@@ -464,8 +501,10 @@ static int max32_i3c_request_emit_start(mxc_i3c_regs_t *regs, uint8_t addr, bool
 	regs->cont_ctrl1 = cont_ctrl1;
 
 	/* Wait for controller to say the operation is done */
-	ret = max32_i3c_status_wait_clear_timeout(regs, MXC_F_I3C_CONT_STATUS_REQ_DONE, 1000);
+	ret = max32_i3c_wait_event(data, regs, MXC_F_I3C_CONT_INTEN_REQ_DONE);
 	if (ret == 0) {
+		max32_i3c_status_clear(regs, MXC_F_I3C_CONT_STATUS_REQ_DONE);
+
 		/* Check for NACK */
 		if (MXC_I3C_Controller_GetError(regs) == E_NO_RESPONSE) {
 			ret = -ENODEV;
@@ -699,64 +738,76 @@ static int max32_i3c_recover_bus(const struct device *dev)
 /**
  * @brief Perform one read transaction.
  *
- * This reads from RX FIFO until COMPLETE bit is set in MSTATUS
- * or time out.
+ * This reads from RX FIFO, sleeping until data is available, until
+ * @p buf_sz bytes were read, or until an error or timeout occurs.
  *
+ * @param data Pointer to controller device instance data.
  * @param regs Pointer to controller registers.
  * @param buf Buffer to store data.
  * @param buf_sz Buffer size in bytes.
+ * @param ibi True if reading an IBI payload, whose length is not known
+ *            in advance and ends when the controller reports DONE.
  *
  * @return Number of bytes read, or negative if error.
  */
-static int max32_i3c_do_one_xfer_read(mxc_i3c_regs_t *regs, uint8_t *buf, uint8_t buf_sz, bool ibi)
+static int max32_i3c_do_one_xfer_read(struct max32_i3c_data *data, mxc_i3c_regs_t *regs,
+				      uint8_t *buf, uint8_t buf_sz, bool ibi)
 {
-	int ret = 0;
+	uint32_t mask = MXC_F_I3C_CONT_INTEN_RX_RDY | MXC_F_I3C_CONT_INTEN_ERRWARN;
 	uint16_t offset = 0;
-	uint16_t readb = 0;
+	int ret;
+
+	if (ibi) {
+		mask |= MXC_F_I3C_CONT_INTEN_DONE;
+	}
 
 	while (offset < buf_sz) {
-		readb = MXC_I3C_ReadRXFIFO(
-			regs, buf + offset, buf_sz - offset,
-			1000); /*
-				* If controller says timed out, we abort the transaction.
-				*/
-		if (max32_i3c_has_error(regs) || readb == 0) {
-			if (MXC_I3C_Controller_GetError(regs) == E_TIME_OUT || readb == 0) {
-				ret = -ETIMEDOUT;
-			}
-			/* clear error  */
-			MXC_I3C_Controller_ClearError(regs);
-
-			/* for ibi, ignore timeout err if any bytes were
-			 * read, since the code doesn't know how many
-			 * bytes will be sent by device. for regular
-			 * application read request, return err always.
-			 */
-			if ((ret == -ETIMEDOUT) && ibi && offset) {
-				break;
+		if (!max32_i3c_status_is_set(regs, MXC_F_I3C_CONT_STATUS_RX_RDY)) {
+			ret = max32_i3c_wait_event(data, regs, mask);
+			if ((ret == 0) && max32_i3c_has_error(regs)) {
+				ret = (MXC_I3C_Controller_GetError(regs) == E_TIME_OUT) ? -ETIMEDOUT
+											 : -EIO;
+				MXC_I3C_Controller_ClearError(regs);
 			}
 
-			if (ret == -ETIMEDOUT) {
-				LOG_ERR("Timeout error");
-			}
+			if (ret < 0) {
+				/*
+				 * The length of an IBI payload is not known, so a
+				 * timeout after some data is the end of the payload.
+				 */
+				if ((ret == -ETIMEDOUT) && ibi && (offset > 0)) {
+					break;
+				}
 
-			goto one_xfer_read_out;
-		} else {
-			offset += readb;
+				if (ret == -ETIMEDOUT) {
+					LOG_ERR("Timeout error");
+				}
+
+				return ret;
+			}
+		}
+
+		while ((offset < buf_sz) &&
+		       max32_i3c_status_is_set(regs, MXC_F_I3C_CONT_STATUS_RX_RDY)) {
+			buf[offset++] = regs->cont_rxfifo8;
+		}
+
+		if (ibi && !max32_i3c_status_is_set(regs, MXC_F_I3C_CONT_STATUS_RX_RDY) &&
+		    max32_i3c_status_is_set(regs, MXC_F_I3C_CONT_STATUS_DONE)) {
+			break;
 		}
 	}
-	ret = offset;
 
-one_xfer_read_out:
-	return ret;
+	return offset;
 }
 
 /**
  * @brief Perform one write transaction.
  *
- * This writes all data in @p buf to TX FIFO or time out
- * waiting for FIFO spaces.
+ * This writes all data in @p buf to TX FIFO, sleeping while the FIFO is
+ * full, or fails on error or timeout.
  *
+ * @param data Pointer to controller device instance data.
  * @param regs Pointer to controller registers.
  * @param buf Buffer containing data to be sent.
  * @param buf_sz Number of bytes in @p buf to send.
@@ -764,21 +815,32 @@ one_xfer_read_out:
  *
  * @return Number of bytes written, or negative if error.
  */
-static int max32_i3c_do_one_xfer_write(mxc_i3c_regs_t *regs, uint8_t *buf, uint16_t buf_sz,
-				       bool no_ending)
+static int max32_i3c_do_one_xfer_write(struct max32_i3c_data *data, mxc_i3c_regs_t *regs,
+				       uint8_t *buf, uint16_t buf_sz, bool no_ending)
 {
-	unsigned int offset = 0;
-	int remaining = buf_sz;
+	uint16_t offset = 0;
+	int ret;
 
-	while (remaining > 0) {
-		if (reg32_poll_timeout(&regs->cont_fifoctrl, MXC_F_I3C_CONT_FIFOCTRL_TX_FULL, 0,
-				       1000)) {
-			return -ETIMEDOUT;
+	while (offset < buf_sz) {
+		if (!max32_i3c_status_is_set(regs, MXC_F_I3C_CONT_STATUS_TX_NFULL)) {
+			ret = max32_i3c_wait_event(
+				data, regs,
+				MXC_F_I3C_CONT_INTEN_TX_NFULL | MXC_F_I3C_CONT_INTEN_ERRWARN);
+			if (ret != 0) {
+				return ret;
+			}
+
+			if (max32_i3c_has_error(regs)) {
+				return -EIO;
+			}
 		}
 
-		offset += MXC_I3C_WriteTXFIFO(regs, buf + offset, ((unsigned int)buf_sz) - offset,
-					      !no_ending, 100);
-		remaining = buf_sz - offset;
+		/* The last byte carries the end of message flag */
+		if ((offset == (buf_sz - 1U)) && !no_ending) {
+			regs->cont_txfifo8e = buf[offset++];
+		} else {
+			regs->cont_txfifo8o = buf[offset++];
+		}
 	}
 
 	return (int)offset;
@@ -811,7 +873,7 @@ static int max32_i3c_do_one_xfer(mxc_i3c_regs_t *regs, struct max32_i3c_data *da
 
 	/* Emit START if so desired */
 	if (emit_start) {
-		ret = max32_i3c_request_emit_start(regs, addr, is_i2c, is_read, buf_sz);
+		ret = max32_i3c_request_emit_start(data, regs, addr, is_i2c, is_read, buf_sz);
 		if (ret != 0) {
 			emit_stop = true;
 
@@ -824,9 +886,9 @@ static int max32_i3c_do_one_xfer(mxc_i3c_regs_t *regs, struct max32_i3c_data *da
 	}
 
 	if (is_read) {
-		ret = max32_i3c_do_one_xfer_read(regs, buf, buf_sz, false);
+		ret = max32_i3c_do_one_xfer_read(data, regs, buf, buf_sz, false);
 	} else {
-		ret = max32_i3c_do_one_xfer_write(regs, buf, buf_sz, no_ending);
+		ret = max32_i3c_do_one_xfer_write(data, regs, buf, buf_sz, no_ending);
 	}
 
 	if (ret < 0) {
@@ -838,7 +900,8 @@ static int max32_i3c_do_one_xfer(mxc_i3c_regs_t *regs, struct max32_i3c_data *da
 		 * Wait for controller to say the operation is done.
 		 * Save time by not clearing the bit.
 		 */
-		ret = max32_i3c_status_wait_timeout(regs, MXC_F_I3C_CONT_STATUS_DONE, 10000);
+		ret = max32_i3c_wait_event(data, regs,
+					   MXC_F_I3C_CONT_INTEN_DONE | MXC_F_I3C_CONT_INTEN_ERRWARN);
 		if (ret != 0) {
 			LOG_ERR("%s: timed out addr 0x%02x, buf_sz %u", __func__, addr, buf_sz);
 			emit_stop = true;
@@ -915,8 +978,8 @@ static int max32_i3c_transfer(const struct device *dev, struct i3c_device_desc *
 		/* Send broadcast if required */
 		if (!(msgs[i].flags & I3C_MSG_NBCH) && (send_broadcast)) {
 			while (1) {
-				ret = max32_i3c_request_emit_start(regs, I3C_BROADCAST_ADDR, false,
-								   false, 0);
+				ret = max32_i3c_request_emit_start(data, regs, I3C_BROADCAST_ADDR,
+								   false, false, 0);
 				if (ret == -ENODEV) {
 					LOG_WRN("emit start of broadcast addr got NACK, maybe IBI");
 					if (max32_i3c_state_get(regs) ==
@@ -1161,7 +1224,7 @@ static int max32_i3c_do_ccc(const struct device *dev, struct i3c_ccc_payload *pa
 	LOG_DBG("CCC[0x%02x]", payload->ccc.id);
 
 	/* Emit START */
-	ret = max32_i3c_request_emit_start(regs, I3C_BROADCAST_ADDR, false, false, 0);
+	ret = max32_i3c_request_emit_start(data, regs, I3C_BROADCAST_ADDR, false, false, 0);
 	if (ret < 0) {
 		LOG_ERR("CCC[0x%02x] %s START error (%d)", payload->ccc.id,
 			i3c_ccc_is_payload_broadcast(payload) ? "broadcast" : "direct", ret);
@@ -1172,7 +1235,8 @@ static int max32_i3c_do_ccc(const struct device *dev, struct i3c_ccc_payload *pa
 	/* Write the CCC code */
 	max32_i3c_status_clear_all(regs);
 	max32_i3c_errwarn_clear_all_nowait(regs);
-	ret = max32_i3c_do_one_xfer_write(regs, &payload->ccc.id, 1, payload->ccc.data_len > 0);
+	ret = max32_i3c_do_one_xfer_write(data, regs, &payload->ccc.id, 1,
+					  payload->ccc.data_len > 0);
 	if (ret < 0) {
 		LOG_ERR("CCC[0x%02x] %s command error (%d)", payload->ccc.id,
 			i3c_ccc_is_payload_broadcast(payload) ? "broadcast" : "direct", ret);
@@ -1184,8 +1248,8 @@ static int max32_i3c_do_ccc(const struct device *dev, struct i3c_ccc_payload *pa
 	if (payload->ccc.data_len > 0) {
 		max32_i3c_status_clear_all(regs);
 		max32_i3c_errwarn_clear_all_nowait(regs);
-		ret = max32_i3c_do_one_xfer_write(regs, payload->ccc.data, payload->ccc.data_len,
-						  false);
+		ret = max32_i3c_do_one_xfer_write(data, regs, payload->ccc.data,
+						  payload->ccc.data_len, false);
 		if (ret < 0) {
 			LOG_ERR("CCC[0x%02x] %s command payload error (%d)", payload->ccc.id,
 				i3c_ccc_is_payload_broadcast(payload) ? "broadcast" : "direct",
@@ -1199,10 +1263,12 @@ static int max32_i3c_do_ccc(const struct device *dev, struct i3c_ccc_payload *pa
 	}
 
 	/* Wait for controller to say the operation is done */
-	ret = max32_i3c_status_wait_clear_timeout(regs, MXC_F_I3C_CONT_STATUS_DONE, 1000);
+	ret = max32_i3c_wait_event(data, regs,
+				   MXC_F_I3C_CONT_INTEN_DONE | MXC_F_I3C_CONT_INTEN_ERRWARN);
 	if (ret != 0) {
 		goto out_ccc_stop;
 	}
+	max32_i3c_status_clear(regs, MXC_F_I3C_CONT_STATUS_DONE);
 
 	if (!i3c_ccc_is_payload_broadcast(payload)) {
 		/*
@@ -1317,7 +1383,7 @@ static void max32_i3c_ibi_work(struct k_work *work)
 	case MXC_V_I3C_CONT_STATUS_IBITYPE_IBI:
 		target = i3c_dev_list_i3c_addr_find(dev, (uint8_t)ibiaddr);
 		if (target != NULL) {
-			ret = max32_i3c_do_one_xfer_read(regs, &payload[0], sizeof(payload), true);
+			ret = max32_i3c_do_one_xfer_read(data, regs, &payload[0], sizeof(payload), true);
 			if (ret >= 0) {
 				payload_sz = (size_t)ret;
 			} else {
@@ -1588,16 +1654,26 @@ out:
 /**
  * @brief Interrupt Service Routine
  *
- * Currently only services interrupts when any target initiates IBIs.
+ * Wakes up threads waiting for transfer progress and, if enabled,
+ * services interrupts when any target initiates IBIs.
  *
  * @param dev Pointer to controller device driver instance.
  */
 static void max32_i3c_isr(const struct device *dev)
 {
-#ifdef CONFIG_I3C_USE_IBI
 	const struct max32_i3c_config *config = dev->config;
+	struct max32_i3c_data *data = dev->data;
 	mxc_i3c_regs_t *regs = config->regs;
+	uint32_t pending = regs->cont_intfl & regs->cont_inten & MAX32_I3C_XFER_INTEN;
 
+	/* Wake up the thread waiting for transfer progress */
+	if (pending != 0U) {
+		/* Level sources stay asserted until serviced, so mask them */
+		regs->cont_intclr = pending;
+		k_sem_give(&data->xfer);
+	}
+
+#ifdef CONFIG_I3C_USE_IBI
 	/* Target initiated IBIs */
 	if (max32_i3c_status_is_set(regs, MXC_F_I3C_CONT_STATUS_TARG_START)) {
 		int err;
@@ -1620,8 +1696,6 @@ static void max32_i3c_isr(const struct device *dev)
 			regs->cont_inten = MXC_F_I3C_CONT_INTEN_TARG_START;
 		}
 	}
-#else
-	ARG_UNUSED(dev);
 #endif
 }
 
@@ -1863,6 +1937,7 @@ static int max32_i3c_init(const struct device *dev)
 		return ret;
 	}
 
+	k_sem_init(&data->xfer, 0, 1);
 	k_mutex_init(&data->lock);
 	k_condvar_init(&data->condvar);
 
