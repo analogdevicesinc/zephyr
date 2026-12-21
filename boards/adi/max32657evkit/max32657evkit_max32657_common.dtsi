@@ -42,6 +42,7 @@
 	aliases {
 		accel0 = &adxl367;
 		led0 = &led1;
+		pressure-sensor = &bmp581;
 		sw0 = &pb1;
 		watchdog0 = &wdt0;
 	};
@@ -97,6 +98,13 @@
 	adxl367: adxl367@530000000000000000 {
 		compatible = "adi,adxl367";
 		reg = <0x53 0x00 0x00>;
+		status = "okay";
+	};
+
+	bmp581: bmp581@460000077010500000 {
+		compatible = "bosch,bmp581";
+		reg = <0x46 0x0770 0x10500000>;
+		v1p0-support;
 		status = "okay";
 	};
 };
